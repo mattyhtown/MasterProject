@@ -224,7 +224,8 @@ class ApexApp(App):
 
     def on_input_changed(self, ev: Input.Changed):
         self.palette = ev.value
-        self.sel[self.screen_name] = 0 if self.screen_name == "portfolio" else self.sel[self.screen_name]
+        if self.current()[1][self.current()[2]][0] == "1d":   # only the palette list; never a position cursor
+            self.sel[self.screen_name] = 0
         self.redraw()
 
     async def on_input_submitted(self, ev: Input.Submitted):
@@ -280,7 +281,12 @@ class ApexApp(App):
             items = (self.snap.get("alerts") or {}).get("items") or []
             if not items:
                 return {"ok": False, "msg": "no open alerts"}
-            top = items[min(self.sel["positions"], len(items) - 1)] if self.screen_name == "positions" else items[0]
+            _, _layouts, _i = self.current()
+            if self.screen_name == "positions" and _layouts[_i][0] == "1l":
+                top = items[min(self.sel["positions"], len(items) - 1)]      # the alert list has the cursor
+            else:
+                p = self.selected_position()
+                top = next((a for a in items if p and a.get("id") == p.get("id")), items[0])
             self.acked.add(_ack_key(top))
             day = time.strftime("%Y-%m-%d")
             merged = sorted(self.acked | set(_read_json(ACK_FILE, {}).get(day, [])))
@@ -295,7 +301,7 @@ class ApexApp(App):
             return {"ok": ok, "msg": "IB re-polled; positions.json annotations refreshed" if ok else
                     "IB not connected"}
         if verb in ("pos close", "pos roll"):
-            return await self._close_selected(roll=verb == "pos roll")
+            return await self._close_selected(roll=verb == "pos roll", want=[str(a) for a in (args or [])])
         if verb == "halt":
             return await self._halt()
         return {"ok": False, "msg": f"unknown verb: {verb}"}
@@ -322,11 +328,14 @@ class ApexApp(App):
             return None
         return items[min(sel, len(items) - 1)] if items else None
 
-    async def _close_selected(self, roll: bool) -> dict:
+    async def _close_selected(self, roll: bool, want=()) -> dict:
         p = self.selected_position()
         if not p:
             return {"ok": False, "msg": "select a position first (F3, j/k)"}
         name = f"{p['sym']} {p['strat']} {p['exp']}"
+        # a named target must be the selected row: never close something other than what was asked
+        if want and not all(w.upper() in (str(p.get("sym", "")).upper(), str(p.get("id", "")).upper()) for w in want):
+            return {"ok": False, "msg": f"asked for {' '.join(want)} but {name} is selected — nothing sent"}
         if (self.snap["positions"].get("src") != "IB" or not p.get("legs")
                 or not self.snap["conn"].get("ib_ok")):
             return {"ok": False, "msg": f"{name}: not a live IB position — nothing sent"}
@@ -354,6 +363,9 @@ class ApexApp(App):
             except Exception as exc:
                 ok = False
                 msg += f" · cancel failed: {exc}"
+        elif self.trading:
+            ok = False
+            msg += " · orders NOT cancelled (IB not connected)"
         else:
             msg += " · orders NOT cancelled (read-only)"
         self.shared.event("Console", msg)
@@ -443,6 +455,8 @@ def _close_combo(ib, legs, account: str = ""):
         order.account = account                   # the account shown, not the routing default
     trade = ib.placeOrder(contract, order)
     ib.sleep(1)
+    if trade.orderStatus.status in ("Cancelled", "ApiCancelled", "Inactive"):
+        raise RuntimeError(f"IB did not accept the close ({trade.orderStatus.status})")
     price = float(order.lmtPrice)
     side = "debit" if (order.action == "BUY" and price > 0) else "credit"
     return f"close {base}x @ {abs(price):.2f} LMT (net {side}) · {trade.orderStatus.status}"

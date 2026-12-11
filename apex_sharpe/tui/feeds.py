@@ -397,7 +397,7 @@ class IBFeed(threading.Thread):
             return None
         for v in (t.last, t.marketPrice(), t.close):
             v = _ok(v)
-            if v:
+            if v and v > 0:                       # IB sends -1 for "no quote"
                 return v
         return None
 
@@ -417,6 +417,8 @@ class IBFeed(threading.Thread):
         stocks = []
         for it in ib.portfolio(self.account) if self.account else ib.portfolio():
             c = it.contract
+            if not it.position:
+                continue                          # closed today: IB still lists it at zero
             if c.secType in ("OPT", "FOP"):
                 groups.setdefault((c.symbol, c.lastTradeDateOrContractMonth), []).append(it)
             elif c.secType == "STK":
@@ -531,7 +533,7 @@ class IBFeed(threading.Thread):
         if not bars:
             return None
         closes = [b.close for b in bars]
-        vol_px = [(b.close, b.volume or 1) for b in bars]
+        vol_px = [(b.close, b.volume if (b.volume or 0) > 0 else 1) for b in bars]
         vwap = sum(p * v for p, v in vol_px) / sum(v for _, v in vol_px)
         orng = bars[:6]   # first 30 minutes
         return {"path": closes, "vwap": vwap, "or_high": max(b.high for b in orng), "or_low": min(b.low for b in orng)}
@@ -920,7 +922,7 @@ class AgentFeed(threading.Thread):
     def _backtest_file(self):
         bt = _read_json(BACKTEST_FILE, None)
         if bt:
-            self.shared.put(backtest={"src": "FILE", **bt})
+            self.shared.put(backtest={**bt, "src": "FILE"})
         elif "backtest" in self.shared.sections:
             self.shared.drop("backtest")
 
@@ -992,7 +994,9 @@ def _stress(nav, maint, greeks, items):
             spot = it["spot"]
             break
     for shock, vix in ((-2, 3), (-5, 8), (-10, 15), (-15, 25)):
-        pnl = d1 * shock + (0.5 * gam * (spot * shock / 100) ** 2 if spot else 0)
+        # gamma per position on its own underlying's move; vega on the VIX points in the label
+        pnl = d1 * shock + sum(0.5 * (it.get("gamma") or 0) * ((it.get("spot") or 0) * shock / 100) ** 2
+                               + (it.get("vega") or 0) * vix for it in items)
         equity = nav + pnl
         used = maint / equity * 100 if equity > 0 else 999
         out.append((f"SPX {shock:+d}% VIX +{vix}", round(used), round(equity - maint)))

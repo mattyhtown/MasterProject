@@ -79,7 +79,7 @@ class CommandServer:
             line = await reader.readline()
             req = json.loads(line or b"{}")
             res = await self.dispatch(req.get("verb", ""), req.get("args", []),
-                                      bool(req.get("yes")), req.get("src", "sock"))
+                                      req.get("yes") is True, req.get("src", "sock"))
             writer.write((json.dumps(res, default=str) + "\n").encode())
             await writer.drain()
         except Exception as exc:  # never let a bad client kill the server

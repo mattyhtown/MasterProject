@@ -324,7 +324,7 @@ def v_1h(snap, ui):
 
 def _urgency(p):
     order = {"EXIT READY": 0, "WATCH": 1, "CLOSING": 2, "NEW": 3, "WORKING": 4}
-    return (order.get(p.get("stage"), 5), p.get("dte") or 999)
+    return (order.get(p.get("stage"), 5), 999 if p.get("dte") is None else p["dte"])
 
 
 def _strike_line(p, width=60):
@@ -402,7 +402,7 @@ def v_1k(snap, ui):
     t = table("POSITION", "STRIKES vs SPOT (◆ spot · █ short · ┃ long)", ("σ", "right"), ("P&L", "right"), "")
     sel = _sel(ui, len(items))
     for i, p in enumerate(items):
-        warn = (p.get("sigma") or 9) < 1.0
+        warn = p.get("sigma") is not None and p["sigma"] < 1.0
         t.add_row(Text(f"{p['sym']} {p['strat']}", style=RED if warn else None), _strike_line(p, 56),
                   num(p.get("sigma"), "{:.1f}"), signed(p.get("pnl")), Text("⚠ <1σ", style=RED) if warn else "",
                   style=SEL if i == sel else None)

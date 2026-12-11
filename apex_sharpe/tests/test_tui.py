@@ -196,3 +196,50 @@ def test_review_round_three():
     # debit vertical risks the premium paid, not the width
     dv = dict(strat="VERT", qty=2, cost=1.5, legs=[leg(2, 100, "C"), leg(-2, 105, "C")])
     assert abs(_capital(dv) - 300) < 1e-6
+
+
+def test_review_round_four():
+    import apex_sharpe.tui.cmd_server as cs
+    from apex_sharpe.tui import views
+    from apex_sharpe.tui.app import ApexApp
+    from apex_sharpe.tui.feeds import IBFeed, Shared
+    # a zero-quantity row left by an intraday close is not a position
+    ib, _ = _fake_ib()
+    exp = (date.today() + timedelta(days=30)).strftime("%Y%m%d")
+    ib.portfolio = lambda acct=None, _p=ib.portfolio(): _p + [NS(contract=_opt(9, "QQQ", 400, "P", exp), position=0,
+                                                              averageCost=0, marketPrice=1.0, unrealizedPNL=0)]
+    f = IBFeed(Shared(), None)
+    f.ib, f.account, f._und = ib, "DU1", {"SPY": _T(562.0)}
+    assert [p["sym"] for p in f._structures(ib)[0]] == ["SPY"]
+    # IB's -1 "no quote" is not a price
+    assert IBFeed._px(NS(last=-1.0, marketPrice=lambda: -1.0, close=float("nan"))) is None
+    # 0 DTE sorts first within a stage, not last
+    assert views._urgency({"stage": "WATCH", "dte": 0}) < views._urgency({"stage": "WATCH", "dte": 30})
+
+    async def go():
+        # "yes" must be the JSON boolean; the string "false" does not skip the confirm
+        calls = []
+
+        async def handler(verb, args, src):
+            calls.append(verb)
+            return {"ok": True, "msg": "done"}
+        srv = cs.CommandServer(handler)
+        await srv.start()
+        import json as _j
+        r, w = await asyncio.open_unix_connection(str(cs.CMD_SOCK))
+        w.write((_j.dumps({"verb": "halt", "yes": "false"}) + "\n").encode())
+        await w.drain()
+        res = _j.loads(await r.readline())
+        w.close()
+        await srv.stop()
+        assert res.get("staged") and not calls
+        # a close that names a symbol refuses when another row is selected
+        app = ApexApp(sample_only=True)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            await app.handle_verb("screen positions", [], "t")
+            p = app.selected_position()
+            if p:
+                res = await app.handle_verb("pos close", ["ZZZZ"], "t")
+                assert res["ok"] is False and "nothing sent" in res["msg"]
+    asyncio.run(go())
