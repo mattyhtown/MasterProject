@@ -278,6 +278,13 @@ def test_same_expiry_strategies_split_by_positions_file(tmp_path):
     # closing row B sends only B's two legs, one lot
     _close_combo(ib, items["B"]["legs"], "DU1")
     assert sorted(l.conId for l in placed["c"].comboLegs) == [3, 4] and float(placed["o"].totalQuantity) == 1
+    # two saved strategies with the same id still get different row ids
+    saved[1]["id"] = "A"
+    path.write_text(json.dumps(saved))
+    f._saved_at = None
+    ids = [p["id"] for p in f._structures(ib)[0]]
+    assert len(ids) == len(set(ids)) == 3
+    saved[1]["id"] = "B"
     # a saved position IB does not fully hold is not carved out: one merged row, as before
     saved[1]["qty"] = 5
     path.write_text(json.dumps(saved))

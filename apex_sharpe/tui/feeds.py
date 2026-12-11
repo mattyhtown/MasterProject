@@ -612,7 +612,10 @@ def _split(legs, saved):
                         for k, q in want.items()):
             for k, q in want.items():
                 left[k] -= q
-            matches.append((str(p.get("id") or i), p, want))
+            tag = str(p.get("id") or i)
+            if any(tag == m[0] for m in matches):   # executor ids repeat for same-day twins
+                tag = f"{tag}#{i}"
+            matches.append((tag, p, want))
     rest = {k: q for k, q in left.items() if abs(q) > 1e-9}
     if not matches:
         return [(None, None, legs)]

@@ -386,7 +386,10 @@ class ApexApp(App):
         """What a staged destructive verb is bound to: the confirm must hit the same target."""
         if verb in ("pos close", "pos roll"):
             p = self.selected_position()
-            return p.get("id") if p else None
+            if not p:
+                return None
+            # the row id plus its exact legs: two rows can never count as the same target
+            return (p.get("id"), tuple(sorted((l.get("conId"), l.get("qty")) for l in p.get("legs") or [])))
         return verb
 
     def _save_ui(self):
