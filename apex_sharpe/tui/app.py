@@ -275,7 +275,7 @@ class ApexApp(App):
                 PAUSE_FLAG.unlink()
                 return {"ok": True, "msg": f"0DTE pause flag removed ({PAUSE_FLAG})"}
             ok = write_flag(PAUSE_FLAG, time.strftime("%Y-%m-%d %H:%M:%S"))
-            return {"ok": ok, "msg": f"0DTE pause flag written ({PAUSE_FLAG}) — agents must check it to stop"
+            return {"ok": ok, "msg": f"0DTE pause flag written ({PAUSE_FLAG}) — the 0DTE and directional loops idle while it is set"
                     if ok else f"could not write {PAUSE_FLAG}"}
         if verb == "alert ack":
             items = (self.snap.get("alerts") or {}).get("items") or []

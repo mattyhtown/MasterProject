@@ -411,6 +411,19 @@ class IBFeed(threading.Thread):
                         "chg_pct": ((last / close - 1) * 100) if last and close else None}
         return out
 
+    def _saved_open(self, sym: str, exp: str):
+        """Open positions.json entries for one symbol and expiry (re-read only when the file changes)."""
+        try:
+            path = Path(self.config.state.positions_path)
+            mtime = path.stat().st_mtime
+            if getattr(self, "_saved_at", None) != mtime:
+                self._saved, self._saved_at = json.loads(path.read_text()), mtime
+        except Exception:
+            self._saved, self._saved_at = [], None
+        rows = [p for p in self._saved if isinstance(p, dict) and p.get("status", "OPEN") == "OPEN"
+                and p.get("symbol") == sym and str(p.get("expiration", ""))[:10].replace("-", "") == exp[:8]]
+        return sorted(rows, key=lambda p: (str(p.get("entry_date", "")), str(p.get("id", ""))))
+
     def _structures(self, ib):
         mult_default = 100.0
         groups: Dict[tuple, List] = {}
@@ -428,7 +441,9 @@ class IBFeed(threading.Thread):
         dte_exit = getattr(self.monitor_cfg, "dte_exit", 21)
         loss_exit = getattr(self.monitor_cfg, "loss_exit_pct", 1.0)
         out = []
-        for (sym, exp), legs in groups.items():
+        subgroups = [(sym, exp, sub, tag, saved) for (sym, exp), legs in groups.items()
+                     for tag, saved, sub in _split(legs, self._saved_open(sym, exp))]
+        for sym, exp, legs, tag, saved in subgroups:
             und = self._underlying(ib, sym)
             spot = self._px(und)
             d = g = th = v = 0.0
@@ -458,6 +473,8 @@ class IBFeed(threading.Thread):
                 rights.add(c.right)
             dte = _dte(exp)
             strat = _detect(legs, dte)
+            if strat == "OPT" and saved:          # the saved position says what this is
+                strat = _short_type(saved.get("type", "")) or "OPT"
             credit = cost < 0
             pct = ((-cost) - (-mark)) / (-cost) if credit and cost and not no_mark else None
             iv = sum(iv_s) / len(iv_s) if iv_s else None
@@ -486,7 +503,7 @@ class IBFeed(threading.Thread):
                 strikes += "p"
             elif rights == {"C"}:
                 strikes += "c"
-            out.append(dict(id=f"{sym}-{exp}", sym=sym, strat=strat, exp=_exp_label(exp), expiry=exp, dte=dte,
+            out.append(dict(id=f"{sym}-{exp}" + (f"-{tag}" if tag else ""), sym=sym, strat=strat, exp=_exp_label(exp), expiry=exp, dte=dte,
                             strikes=strikes, qty=-base if credit else base, cost=abs(cost),
                             mark=None if no_mark else abs(mark), pnl=pnl,
                             delta=d, gamma=g, theta=th, vega=v, pct_tgt=pct, sigma=sigma, spot=spot,
@@ -563,6 +580,55 @@ def _corr(a, b):
     va = math.sqrt(sum((x - ma) ** 2 for x in a))
     vb = math.sqrt(sum((y - mb) ** 2 for y in b))
     return cov / (va * vb) if va and vb else 0.0
+
+
+def _split(legs, saved):
+    """Split one symbol+expiry bucket of IB legs into the strategies positions.json says are open.
+
+    IB reports legs, not strategies. A saved position is carved out only when every one of its legs
+    is fully present in what IB holds; whatever is left over stays together as one more row.
+    Returns [(tag, saved_position_or_None, legs)]; tag is None when the bucket is a single row.
+    """
+    from types import SimpleNamespace as NS
+    by = {}
+    for l in legs:
+        key = (l.contract.right, float(l.contract.strike))
+        if key in by:
+            return [(None, None, legs)]           # same strike twice (another class): don't guess
+        by[key] = l
+    left = {k: float(l.position) for k, l in by.items()}
+    matches = []
+    for i, p in enumerate(saved or []):
+        want = {}
+        try:
+            lots = abs(float(p.get("quantity") or p.get("qty") or p.get("contracts") or 1))
+            for l in p.get("legs") or []:
+                key = ("C" if str(l.get("type", "")).upper().startswith("C") else "P", float(l["strike"]))
+                q = (-1 if str(l.get("action", "")).upper() == "SELL" else 1) * float(l.get("ratio", 1) or 1) * lots
+                want[key] = want.get(key, 0.0) + q
+        except (KeyError, TypeError, ValueError):
+            continue
+        if want and all(q and k in left and left[k] * q > 0 and abs(q) <= abs(left[k]) + 1e-9
+                        for k, q in want.items()):
+            for k, q in want.items():
+                left[k] -= q
+            matches.append((str(p.get("id") or i), p, want))
+    rest = {k: q for k, q in left.items() if abs(q) > 1e-9}
+    if not matches:
+        return [(None, None, legs)]
+    if len(matches) == 1 and not rest:
+        return [(None, matches[0][1], legs)]
+
+    def part(k, q):
+        l = by[k]
+        share = q / float(l.position)
+        upnl = l.unrealizedPNL * share if _ok(l.unrealizedPNL) is not None else l.unrealizedPNL
+        return NS(contract=l.contract, position=q, averageCost=l.averageCost, marketPrice=l.marketPrice,
+                  unrealizedPNL=upnl)
+    out = [(tag, p, [part(k, q) for k, q in want.items()]) for tag, p, want in matches]
+    if rest:
+        out.append(("rest", None, [part(k, q) for k, q in rest.items()]))
+    return out
 
 
 def _detect(legs, dte) -> str:

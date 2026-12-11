@@ -243,3 +243,71 @@ def test_review_round_four():
                 res = await app.handle_verb("pos close", ["ZZZZ"], "t")
                 assert res["ok"] is False and "nothing sent" in res["msg"]
     asyncio.run(go())
+
+
+def test_same_expiry_strategies_split_by_positions_file(tmp_path):
+    import json
+    from apex_sharpe.tui.app import _close_combo
+    from apex_sharpe.tui.feeds import IBFeed, Shared
+    exp = (date.today() + timedelta(days=30)).strftime("%Y%m%d")
+    iso = f"{exp[:4]}-{exp[4:6]}-{exp[6:]}"
+    it = lambda cid, k, r, pos: NS(contract=_opt(cid, "SPY", k, r, exp), position=pos, averageCost=50.0,
+                                   marketPrice=.4, unrealizedPNL=10.0 * abs(pos))
+    # two put verticals in one expiry, plus one long call nothing explains
+    port = [it(1, 540, "P", 2), it(2, 545, "P", -2), it(3, 520, "P", 1), it(4, 525, "P", -1), it(5, 600, "C", 1)]
+    leg = lambda k, a: {"type": "PUT", "strike": k, "action": a, "ratio": 1}
+    saved = [{"id": "A", "symbol": "SPY", "type": "BULL_PUT_SPREAD", "expiration": iso, "status": "OPEN", "qty": 2,
+              "entry_date": "2026-12-01", "legs": [leg(540, "BUY"), leg(545, "SELL")]},
+             {"id": "B", "symbol": "SPY", "type": "BULL_PUT_SPREAD", "expiration": iso, "status": "OPEN", "qty": 1,
+              "entry_date": "2026-12-02", "legs": [leg(520, "BUY"), leg(525, "SELL")]},
+             {"id": "C", "symbol": "SPY", "type": "IRON_CONDOR", "expiration": iso, "status": "CLOSED", "qty": 1,
+              "legs": [leg(540, "BUY"), leg(545, "SELL")]}]
+    path = tmp_path / "positions.json"
+    path.write_text(json.dumps(saved))
+    ib, placed = _fake_ib()
+    ib.portfolio = lambda acct=None: port
+    ib.reqMktData = lambda c, *a: _T(.4, NS(delta=.1, gamma=.01, theta=-.05, vega=.1, impliedVol=.18))
+    ib.reqTickers = lambda *cs: [_T(.4) for c in cs]
+    f = IBFeed(Shared(), NS(ib=None, monitor=None, state=NS(positions_path=str(path))))
+    f.ib, f.account, f._und = ib, "DU1", {"SPY": _T(562.0)}
+    items = {p["id"].split("-")[-1]: p for p in f._structures(ib)[0]}
+    assert set(items) == {"A", "B", "rest"}
+    assert items["A"]["strat"] == "VERT" and abs(items["A"]["qty"]) == 2 and items["A"]["shorts"] == [545]
+    assert items["B"]["shorts"] == [525] and items["rest"]["longs"] == [600]
+    assert abs(items["A"]["pnl"] - 40) < 1e-9 and abs(items["B"]["pnl"] - 20) < 1e-9
+    # closing row B sends only B's two legs, one lot
+    _close_combo(ib, items["B"]["legs"], "DU1")
+    assert sorted(l.conId for l in placed["c"].comboLegs) == [3, 4] and float(placed["o"].totalQuantity) == 1
+    # a saved position IB does not fully hold is not carved out: one merged row, as before
+    saved[1]["qty"] = 5
+    path.write_text(json.dumps(saved))
+    f._saved_at = None
+    ids = [p["id"] for p in f._structures(ib)[0]]
+    assert any(i.endswith("-A") for i in ids) and not any(i.endswith("-B") for i in ids)
+
+
+def test_agents_honour_pause_and_halt(tmp_path, monkeypatch):
+    from apex_sharpe.agents.executor import ExecutorAgent
+    from apex_sharpe.agents.ib_executor import IBExecutorAgent
+    from apex_sharpe.governance import halt
+    monkeypatch.setenv("APEX_DIR", str(tmp_path))
+    assert halt.block_reason() is None and halt.block_reason(zero_dte=True) is None
+    (tmp_path / "0dte.paused").write_text("x")
+    assert halt.block_reason() is None and "paused" in halt.block_reason(zero_dte=True)
+    calls = []
+    ib = NS(config=None, is_connected=True, place_combo_order=lambda *a, **k: calls.append(a))
+    ex = IBExecutorAgent(ib)
+    res = ex.run({"action": "open_directional", "trade": {}, "symbol": "SPX", "expiry": "2026-12-11", "spot": 1})
+    assert not res.success and not calls                      # pause blocks the 0DTE/directional open
+    (tmp_path / "HALT").write_text("x")
+    assert "HALT" in halt.block_reason()
+    assert not ex.run({"action": "open", "decisions": [{"x": 1}]}).success and not calls
+    sim = ExecutorAgent().run({"decisions": [{"x": 1}]})
+    assert not sim.success and sim.data["new_positions"] == []
+    # a close is never blocked by the flags: it reaches the close path
+    reached = []
+    ex._run_close = lambda pos, why: reached.append(pos) or ex._result(success=True)
+    assert ex.run({"action": "close", "position": {"id": 1}}).success and reached
+    (tmp_path / "HALT").unlink()
+    (tmp_path / "0dte.paused").unlink()
+    assert halt.block_reason(zero_dte=True) is None

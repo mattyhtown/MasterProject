@@ -28,6 +28,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from .base import BaseAgent
 from ..config import IBCfg, ExecutorCfg, MonitorCfg
 from ..data.ib_client import IBClient
+from ..governance.halt import block_reason
 from ..types import AgentResult, C
 
 
@@ -96,6 +97,14 @@ class IBExecutorAgent(BaseAgent):
                 success=False,
                 errors=["IB not connected"],
             )
+
+        if action in ("open", "open_directional"):
+            # operator stop flags from the console: no new positions; closes still go through
+            reason = block_reason(zero_dte=action == "open_directional")
+            if reason:
+                print(f"  {C.YELLOW}[IBExecutor] not opening: {reason}{C.RESET}")
+                return self._result(success=False, data={"new_positions": [], "blocked": reason},
+                                    errors=[reason])
 
         if action == "open":
             return self._run_open_ic(context.get("decisions", []))

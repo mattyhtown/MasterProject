@@ -39,7 +39,8 @@ Read-only (the default), the console tries ports 4001, 4002, 7496 and 7497 on `I
 - By default nothing is sent. With `APEX_TUI_TRADING=1`, **close** sends one LMT order at the current mid, on the account shown. One leg goes out as a plain order; several legs go out as a combo.
 - Close needs a second press 0.4–3 s after the first, on the same selected position. Moving the selection, or a duplicate delivery of the same command, stages again instead of confirming.
 - Close is refused when an order on those contracts is already working, when a leg has no two-sided quote, when the legs don't form one recognised structure, and from the kanban layout (1j), which has no row cursor.
-- IB reports legs, not strategies: every option leg with the same symbol and expiry is shown as one position. If you hold two separate strategies in the same expiry, close them in TWS.
+- IB reports legs, not strategies. Legs with the same symbol and expiry are split into the strategies `positions.json` lists as open, when every leg of a saved strategy is present in the account; each gets its own row and its own close. Legs no saved strategy explains stay together as one row (tag `rest`). Where two strategies share a strike, IB's average cost for that strike is blended across both.
+- **Pause and HALT** are honoured by the repo's agents (`apex_sharpe/governance/halt.py`): HALT stops every executor from opening positions and stops the IC scan; pause or HALT idles the 0DTE and directional loops. Closing a position is never blocked.
 - **roll** closes the position. Re-open the replacement from F2.
 - **HALT** writes `~/.apex/HALT` and `~/.apex/0dte.paused`. With trading on, it also sends `reqGlobalCancel`.
 - **pause 0DTE** toggles `~/.apex/0dte.paused`. `ZeroDTEAgent` and the pipelines do not read these flags yet. Add a check in their loops to make pause and HALT stop them.

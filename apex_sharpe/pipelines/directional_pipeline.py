@@ -37,6 +37,7 @@ from ..config import AppConfig
 from ..data.orats_client import ORATSClient
 from ..data.state import StateManager
 from ..data.yfinance_client import yf_price, yf_credit
+from ..governance.halt import block_reason
 from ..types import C, TradeStructure
 
 
@@ -209,9 +210,21 @@ class DirectionalPipeline:
         #           "trade": Dict, "flipped": bool}}
         active_trades: Dict[str, Dict] = {}
         n = 0
+        blocked = None
 
         try:
             while True:
+                # operator pause / HALT from the console: no signals, trades or alerts until it clears
+                reason = block_reason(zero_dte=True)
+                if reason:
+                    if blocked != reason:
+                        print(f"\n  {C.YELLOW}Paused: {reason}{C.RESET}")
+                    blocked = reason
+                    time.sleep(min(cfg.poll_interval, 15))
+                    continue
+                if blocked:
+                    print(f"  {C.GREEN}Resumed.{C.RESET}")
+                    blocked = None
                 n += 1
                 hyg, tlt, hyg_p, tlt_p = yf_credit()
                 credit_sig = self.monitor.compute_credit_signal(
