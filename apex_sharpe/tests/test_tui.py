@@ -311,3 +311,23 @@ def test_agents_honour_pause_and_halt(tmp_path, monkeypatch):
     (tmp_path / "HALT").unlink()
     (tmp_path / "0dte.paused").unlink()
     assert halt.block_reason(zero_dte=True) is None
+
+
+def test_review_round_five():
+    from apex_sharpe.tui.app import _close_combo
+    from apex_sharpe.tui.feeds import _capital, _detect
+    ib, placed = _fake_ib()
+    # the account no longer holds that size (or the sign flipped): nothing is sent
+    for qty in (5, -2):
+        with pytest.raises(RuntimeError):
+            _close_combo(ib, [dict(conId=1, qty=qty, strike=540, right="P")])
+    assert "o" not in placed
+    # a call ratio (net short calls) is not defined risk: market value, not wing width
+    leg = lambda q, k, r: dict(conId=0, qty=q, strike=k, right=r)
+    ratio = dict(strat="OPT", qty=-1, cost=1.0, mark=2.5, shorts=[105], longs=[100],
+                 legs=[leg(1, 100, "C"), leg(-2, 105, "C")])
+    assert _capital(ratio) == 250
+    # a mixed bundle expiring today is not one "0DTE" structure
+    L = lambda k, r, pos: NS(contract=NS(right=r, strike=k), position=pos)
+    assert _detect([L(1, "P", 1), L(2, "P", -1), L(3, "P", 1), L(4, "P", -1), L(5, "C", 1)], 0) == "OPT"
+    assert _detect([L(1, "P", 1), L(2, "P", -1)], 0) == "0DTE"

@@ -635,7 +635,9 @@ def _detect(legs, dte) -> str:
     rights = [l.contract.right for l in legs]
     strikes = {l.contract.strike for l in legs}
     if dte == 0:
-        return "0DTE"
+        # today's expiry is "0DTE" only when the legs are one structure; a mixed bundle stays OPT
+        shape = _detect(legs, None)
+        return "0DTE" if (shape != "OPT" or len(legs) == 1) else "OPT"
     if len(legs) == 4 and rights.count("P") == 2 and rights.count("C") == 2:
         return "IC"
     if len(legs) == 3 and len(set(rights)) == 1:
@@ -1020,7 +1022,9 @@ def _capital(it) -> float:
         return abs((it.get("mark") or 0) * qty)
     legs = [l for l in (it.get("legs") or []) if l.get("right") in ("P", "C") and l.get("strike")]
     if legs and len(legs) == len(it.get("legs") or []):
-        if sum(l["qty"] for l in legs if l["right"] == "C") >= 0:      # no net short calls: loss is bounded
+        if sum(l["qty"] for l in legs if l["right"] == "C") < 0:       # net short calls: loss is unbounded
+            return abs((it.get("mark") or 0) * qty * 100)
+        else:
             def payoff(s):
                 return sum(l["qty"] * max(0.0, (s - l["strike"]) if l["right"] == "C" else (l["strike"] - s))
                            for l in legs)

@@ -286,7 +286,9 @@ class ApexApp(App):
                 top = items[min(self.sel["positions"], len(items) - 1)]      # the alert list has the cursor
             else:
                 p = self.selected_position()
-                top = next((a for a in items if p and a.get("id") == p.get("id")), items[0])
+                top = next((a for a in items if p and a.get("id") == p.get("id")), None if p else items[0])
+                if top is None:                   # never dismiss another position's alert
+                    return {"ok": False, "msg": f"no open alert on {p['sym']} {p['strat']} {p['exp']}"}
             self.acked.add(_ack_key(top))
             day = time.strftime("%Y-%m-%d")
             merged = sorted(self.acked | set(_read_json(ACK_FILE, {}).get(day, [])))
@@ -339,7 +341,7 @@ class ApexApp(App):
         if (self.snap["positions"].get("src") != "IB" or not p.get("legs")
                 or not self.snap["conn"].get("ib_ok")):
             return {"ok": False, "msg": f"{name}: not a live IB position — nothing sent"}
-        if p.get("strat") == "OPT":
+        if p.get("strat") == "OPT" and len(p.get("legs") or []) > 1:
             return {"ok": False, "msg": f"{name}: legs don't form one recognised structure (several strategies "
                                         f"may share this expiry) — close it in TWS"}
         if not self.trading:
@@ -409,6 +411,13 @@ def _close_combo(ib, legs, account: str = ""):
     if any(q == 0 or abs(q) != int(abs(q)) for q in qtys):
         raise RuntimeError("leg quantities are not whole contracts")
     ids = {l["conId"] for l in legs}
+    held = {}
+    for it in (ib.portfolio(account) if account else ib.portfolio()):
+        held[it.contract.conId] = held.get(it.contract.conId, 0) + it.position
+    for l in legs:                                # the screen is up to 5 s old: check IB still holds this
+        h = held.get(l["conId"], 0)
+        if h * l["qty"] <= 0 or abs(h) < abs(l["qty"]):
+            raise RuntimeError("IB no longer holds this position at that size — refresh and retry")
     try:
         ib.reqAllOpenOrders()                     # orders from TWS and other client ids, not just ours
     except Exception as exc:
