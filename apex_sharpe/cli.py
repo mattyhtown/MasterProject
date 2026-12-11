@@ -48,6 +48,9 @@ Usage:
     python -m apex_sharpe signal-analysis — 20 signals × 5 regimes backtest analysis
     python -m apex_sharpe chain-ingest    — Intraday chain snapshots to Supabase
     python -m apex_sharpe uw-flow         — Unusual Whales flow alerts (research/paper only)
+    python -m apex_sharpe tui             — Operator console (F1–F11, live IB + agents; --sample)
+    python -m apex_sharpe cmd <verb>      — Send a command to the running console
+    python -m apex_sharpe keymap [--xkeys] — Print the console keymap / X-keys table
 """
 
 import sys
@@ -119,6 +122,11 @@ Interactive Brokers:
 
 Research data (paper only):
   uw-flow         Unusual Whales flow alerts [ticker] [limit]
+
+Operator console:
+  tui             F1–F11 console: live IB Gateway/TWS + agents [--sample]
+  cmd <verb>      Send a verb to the running console (screen scan, pos close, halt…)
+  keymap          Print the keymap [--xkeys for the X-keys/MacroWorks table]
 """
 
 
@@ -363,6 +371,18 @@ def main() -> None:
             pipeline.run_status()
         else:
             print(f"leaps sub-commands: scan [ticker], manage, status")
+
+    elif mode == "tui":
+        from .tui.app import run as run_tui
+        run_tui(config, orats, state, sample_only="--sample" in sys.argv)
+
+    elif mode == "cmd":
+        from .tui.cmd import send
+        print(send(sys.argv[2:]))
+
+    elif mode == "keymap":
+        from .tui.keymap import print_table
+        print_table(xkeys="--xkeys" in sys.argv)
 
     elif mode == "portfolio":
         from .pipelines.directional_pipeline import DirectionalPipeline

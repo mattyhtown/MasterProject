@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from .base import BaseAgent
 from ..config import ZeroDTECfg
 from ..data.yfinance_client import yf_price, yf_credit
+from ..governance.halt import block_reason
 from ..types import AgentResult, C
 
 
@@ -788,6 +789,7 @@ class ZeroDTEAgent(BaseAgent):
                     print(f"  Loaded prev-day: {ticker} ({d})")
 
         n = 0
+        blocked = None
         try:
             while True:
                 # Auto-exit after market close
@@ -796,6 +798,17 @@ class ZeroDTEAgent(BaseAgent):
                           f"{len(self.log_entries)} entries "
                           f"-> {state.signals_path}{C.RESET}")
                     return
+                # operator pause / HALT from the console: no signals, no alerts, until it clears
+                reason = block_reason(zero_dte=True)
+                if reason:
+                    if blocked != reason:
+                        print(f"\n  {C.YELLOW}Paused: {reason}{C.RESET}")
+                    blocked = reason
+                    time.sleep(min(cfg.poll_interval, 15))
+                    continue
+                if blocked:
+                    print(f"  {C.GREEN}Resumed.{C.RESET}")
+                    blocked = None
                 n += 1
                 hyg, tlt, hyg_p, tlt_p = yf_credit()
                 credit_sig = self.compute_credit_signal(hyg, tlt, hyg_p, tlt_p)

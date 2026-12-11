@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional
 
 from .base import BaseAgent
 from ..config import ExecutorCfg, MonitorCfg
+from ..governance.halt import block_reason
 from ..types import AgentResult, C
 
 # Optional: enhanced fill simulation via FillSimulator
@@ -49,6 +50,11 @@ class ExecutorAgent(BaseAgent):
             decisions: List[Dict] from RiskAgent (each has candidate + decision)
         """
         decisions = context["decisions"]
+        reason = block_reason()                   # operator HALT from the console: open nothing
+        if reason:
+            print(f"  {C.YELLOW}[Executor] not opening: {reason}{C.RESET}")
+            return self._result(success=False, data={"new_positions": [], "blocked": reason},
+                                errors=[reason])
         new_positions = self._run_open(decisions)
         return self._result(
             success=True,

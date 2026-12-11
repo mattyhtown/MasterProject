@@ -54,6 +54,12 @@ class ICPipeline:
         print(f"Time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
         print("=" * 80)
 
+        from ..governance.halt import block_reason
+        reason = block_reason()
+        if reason:
+            print(f"[Pipeline] scan skipped: {reason}")
+            return
+
         positions = self.state.load_positions()
 
         # 1. Scan
