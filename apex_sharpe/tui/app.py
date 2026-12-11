@@ -352,11 +352,12 @@ class ApexApp(App):
                 await asyncio.to_thread(self.ib_feed.call, lambda ib: ib.reqGlobalCancel())
                 msg += " · all working orders cancelled"
             except Exception as exc:
+                ok = False
                 msg += f" · cancel failed: {exc}"
         else:
             msg += " · orders NOT cancelled (read-only)"
         self.shared.event("Console", msg)
-        return {"ok": True, "msg": msg}
+        return {"ok": ok, "msg": msg}                 # a failed flag write or cancel is not a halt
 
     async def publish_state(self):
         a, z, mg, al = self.snap["account"], self.snap["zerodte"], self.snap["margin"], self.snap["alerts"]
@@ -396,6 +397,10 @@ def _close_combo(ib, legs, account: str = ""):
     if any(q == 0 or abs(q) != int(abs(q)) for q in qtys):
         raise RuntimeError("leg quantities are not whole contracts")
     ids = {l["conId"] for l in legs}
+    try:
+        ib.reqAllOpenOrders()                     # orders from TWS and other client ids, not just ours
+    except Exception as exc:
+        raise RuntimeError(f"could not list working orders ({exc}) — not sending a close blind")
     for t in ib.openTrades():
         c = t.contract
         working = {cl.conId for cl in (c.comboLegs or [])} or {c.conId}
@@ -417,22 +422,23 @@ def _close_combo(ib, legs, account: str = ""):
         ratio = int(abs(l["qty"])) // base
         parts.append((c, action, ratio))
         mid += (bid + ask) / 2 * ratio * (1 if action == "BUY" else -1)
-    index = cons[0].symbol in ("SPX", "NDX", "RUT", "XSP")
-    tick = 0.05 if index else 0.01                # index options and their combos trade in nickels
-    mid = round(round(mid / tick) * tick, 2)
+    sym = cons[0].symbol
     if len(parts) == 1:
         c, action, _ = parts[0]
         if not c.exchange:
             c.exchange = "SMART"
-        order = LimitOrder(action, base, round(abs(mid), 2))
+        tick = _leg_tick(ib, c, abs(mid))
+        price = max(tick, round(round(abs(mid) / tick) * tick, 2))    # never a zero limit
+        order = LimitOrder(action, base, price)
         contract = c
     else:
-        contract = Bag(symbol=cons[0].symbol, currency="USD", exchange="SMART")
-        if cons[0].symbol in ("SPX", "NDX", "RUT", "XSP"):
+        tick = 0.05 if sym in ("SPX", "NDX", "RUT") else 0.01         # complex-order increments
+        contract = Bag(symbol=sym, currency="USD", exchange="SMART")
+        if sym in ("SPX", "NDX", "RUT", "XSP"):
             contract.exchange = "CBOE"
         contract.comboLegs = [ComboLeg(conId=c.conId, ratio=r, action=a, exchange=contract.exchange)
                               for c, a, r in parts]
-        order = LimitOrder("BUY", base, round(mid, 2))
+        order = LimitOrder("BUY", base, round(round(mid / tick) * tick, 2))
     if account:
         order.account = account                   # the account shown, not the routing default
     trade = ib.placeOrder(contract, order)
@@ -440,6 +446,24 @@ def _close_combo(ib, legs, account: str = ""):
     price = float(order.lmtPrice)
     side = "debit" if (order.action == "BUY" and price > 0) else "credit"
     return f"close {base}x @ {abs(price):.2f} LMT (net {side}) · {trade.orderStatus.status}"
+
+
+def _leg_tick(ib, contract, price: float) -> float:
+    """Minimum price increment for one option at this price: IB's own market rule when it answers,
+    else the usual table (index options 0.05 under $3 and 0.10 from $3; XSP and the rest 0.01)."""
+    try:
+        cd = ib.reqContractDetails(contract)[0]
+        exchanges, rules = cd.validExchanges.split(","), cd.marketRuleIds.split(",")
+        rule = rules[exchanges.index(contract.exchange)] if contract.exchange in exchanges else rules[0]
+        steps = [i for i in ib.reqMarketRule(int(rule)) if float(i.lowEdge) <= price]
+        tick = float(max(steps, key=lambda i: float(i.lowEdge)).increment)
+        if tick > 0:
+            return tick
+    except Exception:
+        pass
+    if contract.symbol in ("SPX", "NDX", "RUT"):
+        return 0.05 if price < 3 else 0.10
+    return 0.01
 
 
 def run(config=None, orats=None, state=None, sample_only=False):

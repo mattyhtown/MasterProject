@@ -85,6 +85,10 @@ def _fake_ib():
         def sleep(self, s):
             pass
 
+        def reqAllOpenOrders(self):
+            placed["asked_all"] = True
+            return []
+
         def openTrades(self):
             return placed.get("open", [])
 
@@ -162,3 +166,33 @@ def test_confirm_is_bound_to_target_and_not_a_duplicate():
         assert calls == ["pos close"]
 
     asyncio.run(go())
+
+
+def test_review_round_three():
+    from apex_sharpe.tui.app import _close_combo, _leg_tick
+    from apex_sharpe.tui.feeds import _capital, _check_mode, _is_paper
+    # the account id decides paper/live; a live account on a paper port is refused, and the reverse
+    assert _is_paper("U123", 4002) is False and _is_paper("DU1", 4001) is True
+    _check_mode("DU1", 4002, True)
+    _check_mode("U123", 4001, False)
+    for acct, port, cfg in (("U123", 4002, True), ("DU1", 4001, True), ("DU1", 4002, False), ("", 4002, True)):
+        with pytest.raises(RuntimeError):
+            _check_mode(acct, port, cfg)
+    # the close guard asks for every client's working orders
+    ib, placed = _fake_ib()
+    _close_combo(ib, [dict(conId=1, qty=2, strike=540, right="P")])
+    assert placed["asked_all"]
+    # index single legs: nickels under $3, dimes from $3; XSP pennies
+    assert _leg_tick(ib, NS(symbol="SPX", exchange="CBOE"), 2.4) == 0.05
+    assert _leg_tick(ib, NS(symbol="SPX", exchange="CBOE"), 3.0) == 0.10
+    assert _leg_tick(ib, NS(symbol="XSP", exchange="CBOE"), 5.0) == 0.01
+    leg = lambda q, k, r: dict(conId=0, qty=q, strike=k, right=r)
+    # iron condor, 5-wide, 1.22 credit x3: (5 - 1.22) x 100 x 3
+    ic = dict(strat="IC", qty=-3, cost=1.22, legs=[leg(3, 540, "P"), leg(-3, 545, "P"), leg(-3, 580, "C"), leg(3, 585, "C")])
+    assert abs(_capital(ic) - 1134) < 1e-6
+    # broken-wing put fly 115/105/90 for a 1.00 credit: far wing minus near wing, less the credit
+    bwb = dict(strat="BWB", qty=-1, cost=1.0, legs=[leg(1, 115, "P"), leg(-2, 105, "P"), leg(1, 90, "P")])
+    assert abs(_capital(bwb) - 400) < 1e-6
+    # debit vertical risks the premium paid, not the width
+    dv = dict(strat="VERT", qty=2, cost=1.5, legs=[leg(2, 100, "C"), leg(-2, 105, "C")])
+    assert abs(_capital(dv) - 300) < 1e-6

@@ -294,10 +294,9 @@ class IBFeed(threading.Thread):
             try:
                 accts = ib.managedAccounts()
                 account = self.account or (accts[0] if accts else "")
-                paper = port in (4002, 7497) or account.startswith("D")
-                if not self.readonly and paper != self.cfg_paper:
-                    raise RuntimeError(f"{account} on :{port} is {'paper' if paper else 'live'} but "
-                                       f"IBCfg.paper={self.cfg_paper}")
+                paper = _is_paper(account, port)
+                if not self.readonly:
+                    _check_mode(account, port, self.cfg_paper)
                 # type 3: TWS returns live data where subscribed and delayed data otherwise
                 ib.reqMarketDataType(3)
             except Exception as exc:
@@ -926,14 +925,45 @@ class AgentFeed(threading.Thread):
             self.shared.drop("backtest")
 
 
+def _is_paper(account: str, port: int) -> bool:
+    """The account id decides (IB paper ids start with D); the port only when no id is known."""
+    if account:
+        return account.startswith("D")
+    return port in (4002, 7497)
+
+
+def _check_mode(account: str, port: int, cfg_paper: bool):
+    """Trading only: the account AND a standard port must both agree with IBCfg.paper."""
+    want = "paper" if cfg_paper else "live"
+    if not account:
+        raise RuntimeError(f"no account id on :{port}, cannot confirm it is {want}")
+    if account.startswith("D") != cfg_paper:
+        raise RuntimeError(f"{account} on :{port} is {'paper' if account.startswith('D') else 'live'} but "
+                           f"IBCfg.paper={cfg_paper}")
+    if port in PORTS and (port in (4002, 7497)) != cfg_paper:
+        raise RuntimeError(f":{port} is a {'paper' if port in (4002, 7497) else 'live'} port but "
+                           f"IBCfg.paper={cfg_paper}")
+
+
 def _capital(it) -> float:
-    """Capital behind a structure: spread width for defined-risk shorts, market value otherwise."""
+    """Capital behind a structure: its worst loss at expiry when that is bounded, else market value."""
     qty = abs(it.get("qty") or 0)
+    if it.get("strat") == "STK":
+        return abs((it.get("mark") or 0) * qty)
+    legs = [l for l in (it.get("legs") or []) if l.get("right") in ("P", "C") and l.get("strike")]
+    if legs and len(legs) == len(it.get("legs") or []):
+        if sum(l["qty"] for l in legs if l["right"] == "C") >= 0:      # no net short calls: loss is bounded
+            def payoff(s):
+                return sum(l["qty"] * max(0.0, (s - l["strike"]) if l["right"] == "C" else (l["strike"] - s))
+                           for l in legs)
+            worst = min(payoff(s) for s in [0.0] + [l["strike"] for l in legs])
+            premium = (it.get("cost") or 0) * qty * (1 if (it.get("qty") or 0) < 0 else -1)   # + received
+            return max(0.0, -(worst + premium)) * 100
     shorts, longs = it.get("shorts") or [], it.get("longs") or []
-    if shorts and longs:
+    if shorts and longs:                                               # no leg detail (file fallback)
         width = max(min(abs(s - l) for l in longs) for s in shorts)
         return width * 100 * qty
-    return abs((it.get("mark") or 0) * qty * (1 if it["strat"] == "STK" else 100))
+    return abs((it.get("mark") or 0) * qty * 100)
 
 
 def _short_type(t: str) -> str:
