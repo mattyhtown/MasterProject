@@ -434,6 +434,7 @@ class IBFeed(threading.Thread):
             iv_s = []
             cost = mark = pnl = 0.0
             shorts, longs, rights = [], [], set()
+            no_mark = False
             base = min(abs(l.position) for l in legs) or 1
             for l in legs:
                 c = l.contract
@@ -448,6 +449,8 @@ class IBFeed(threading.Thread):
                     if _ok(mg.impliedVol):
                         iv_s.append(mg.impliedVol)
                 cost += l.averageCost * l.position / mult / base
+                if _ok(l.marketPrice) is None:
+                    no_mark = True            # a missing leg price must not look like a cheap close
                 mark += (_ok(l.marketPrice) or 0) * l.position / base
                 pnl += _ok(l.unrealizedPNL) or 0
                 (shorts if l.position < 0 else longs).append(c.strike)
@@ -455,7 +458,7 @@ class IBFeed(threading.Thread):
             dte = _dte(exp)
             strat = _detect(legs, dte)
             credit = cost < 0
-            pct = ((-cost) - (-mark)) / (-cost) if credit and cost else None
+            pct = ((-cost) - (-mark)) / (-cost) if credit and cost and not no_mark else None
             iv = sum(iv_s) / len(iv_s) if iv_s else None
             sigma = None
             if spot and iv and shorts and dte is not None:
@@ -483,7 +486,8 @@ class IBFeed(threading.Thread):
             elif rights == {"C"}:
                 strikes += "c"
             out.append(dict(id=f"{sym}-{exp}", sym=sym, strat=strat, exp=_exp_label(exp), expiry=exp, dte=dte,
-                            strikes=strikes, qty=-base if credit else base, cost=abs(cost), mark=abs(mark), pnl=pnl,
+                            strikes=strikes, qty=-base if credit else base, cost=abs(cost),
+                            mark=None if no_mark else abs(mark), pnl=pnl,
                             delta=d, gamma=g, theta=th, vega=v, pct_tgt=pct, sigma=sigma, spot=spot,
                             shorts=sorted(shorts), longs=sorted(longs), stage=stage, alert=alert,
                             exit_rule=f"{prof_tgt:.0%} / {dte_exit} DTE" if credit else "manual",
@@ -746,8 +750,7 @@ class AgentFeed(threading.Thread):
         items = (self.shared.sections.get("positions") or {}).get("items") or []
         by = {}
         for it in items:
-            val = abs((it.get("mark") or 0) * (it.get("qty") or 0) * (1 if it["strat"] == "STK" else 100))
-            by[it["strat"]] = by.get(it["strat"], 0) + val
+            by[it["strat"]] = by.get(it["strat"], 0) + _capital(it)
         tiers = [("Core (LEAPS)", pc.leaps_pct * 100, by.get("LEAPS", 0)),
                  ("Income (IC)", pc.ic_pct * 100, by.get("IC", 0) + by.get("VERT", 0)),
                  ("Directional", pc.directional_pct * 100, by.get("0DTE", 0)),
@@ -921,6 +924,16 @@ class AgentFeed(threading.Thread):
             self.shared.put(backtest={"src": "FILE", **bt})
         elif "backtest" in self.shared.sections:
             self.shared.drop("backtest")
+
+
+def _capital(it) -> float:
+    """Capital behind a structure: spread width for defined-risk shorts, market value otherwise."""
+    qty = abs(it.get("qty") or 0)
+    shorts, longs = it.get("shorts") or [], it.get("longs") or []
+    if shorts and longs:
+        width = max(min(abs(s - l) for l in longs) for s in shorts)
+        return width * 100 * qty
+    return abs((it.get("mark") or 0) * qty * (1 if it["strat"] == "STK" else 100))
 
 
 def _short_type(t: str) -> str:

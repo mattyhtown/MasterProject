@@ -188,9 +188,9 @@ class ApexApp(App):
         self.redraw()
 
     def action_move(self, step: int):
-        if isinstance(self.focused, Input):
-            return
         _, layouts, i = self.current()
+        if isinstance(self.focused, Input) and layouts[i][0] != "1d":
+            return                                # in the palette layout ↑↓ move its selection
         n = views.list_len(self.screen_name, layouts[i][0], self.snap, self.ui())
         if n:
             self.sel[self.screen_name] = max(0, min(n - 1, self.sel[self.screen_name] + step))
@@ -417,6 +417,9 @@ def _close_combo(ib, legs, account: str = ""):
         ratio = int(abs(l["qty"])) // base
         parts.append((c, action, ratio))
         mid += (bid + ask) / 2 * ratio * (1 if action == "BUY" else -1)
+    index = cons[0].symbol in ("SPX", "NDX", "RUT", "XSP")
+    tick = 0.05 if index else 0.01                # index options and their combos trade in nickels
+    mid = round(round(mid / tick) * tick, 2)
     if len(parts) == 1:
         c, action, _ = parts[0]
         if not c.exchange:
