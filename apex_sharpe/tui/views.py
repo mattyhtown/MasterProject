@@ -394,7 +394,7 @@ def v_1j(snap, ui):
         cols.append(panel(stack(*body), ("⚠ " if s == "WATCH" else "✓ " if s == "EXIT READY" else "") + s))
     g.add_row(*cols)
     return stack(panel(g, "F3 POSITIONS · lifecycle board  (stages from MonitorAgent rules)", snap["positions"]),
-                 keys("j/k", "card", "ctrl+alt+c", "close", "ctrl+alt+r", "roll", "[ ]", "layout"))
+                 keys("[ ]", "layout  (close/roll from 1i, 1k or 1l)"))
 
 
 def v_1k(snap, ui):
@@ -946,6 +946,8 @@ def list_len(screen, layout_id, snap, ui):
     if screen == "scan":
         return len(_cands(snap))
     if screen == "positions":
+        if layout_id == "1j":
+            return 0
         if layout_id == "1l":
             return len(snap["alerts"]["items"])
         if layout_id == "1k":

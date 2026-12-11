@@ -43,14 +43,33 @@ def _read_json(p: Path, default):
         return default
 
 
-def _write_json(p: Path, obj):
+def ensure_dir() -> Path:
+    """~/.apex is private to the console user: sockets and state files live there."""
+    APEX_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps(obj, default=str))
-        tmp.replace(p)
-    except Exception:
+        os.chmod(APEX_DIR, 0o700)
+    except OSError:
         pass
+    return APEX_DIR
+
+
+def _write_json(p: Path, obj) -> bool:
+    """Atomic write through a unique temp file (never follows a planted symlink). True on success."""
+    import tempfile
+    try:
+        ensure_dir() if p.parent == APEX_DIR else p.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=p.name + ".", suffix=".tmp")
+        with os.fdopen(fd, "w") as f:
+            f.write(json.dumps(obj, default=str))
+        os.replace(tmp, p)
+        return True
+    except Exception:
+        return False
+
+
+def write_flag(p: Path, text: str) -> bool:
+    """Create/replace a flag file without following symlinks."""
+    return _write_json(p, text)
 
 
 def _ok(x) -> Optional[float]:
@@ -105,6 +124,13 @@ class Shared:
         self.events: List[tuple] = []
         self.version = 0
 
+    def drop(self, *names):
+        """Remove sections whose source is gone, so stale data can't be shown or acted on."""
+        with self._lock:
+            for n in names:
+                self.sections.pop(n, None)
+            self.version += 1
+
     def put(self, **sections):
         with self._lock:
             self.sections.update(sections)
@@ -146,7 +172,8 @@ class Shared:
                 {"level": lvl.get(p.get("stage"), "info"), "time": "", "pnl": p.get("pnl"),
                  "text": f"{p['sym']} {p['strat']} {p['exp']} {p['alert']}",
                  "detail": f"mark {p.get('mark') or 0:.2f} vs cost {p.get('cost') or 0:.2f} · rule {p.get('exit_rule')}",
-                 "actions": "[ctrl+alt+c close]  [ctrl+alt+r roll]  [ctrl+alt+a ack]", "id": p.get("id")}
+                 "actions": "[ctrl+alt+c close]  [ctrl+alt+r roll]  [ctrl+alt+a ack]", "id": p.get("id"),
+                 "ack_key": f"{p.get('id')}|{p.get('stage')}|{p.get('alert')}"}
                 for p in sorted(items, key=lambda p: ["EXIT READY", "WATCH", "CLOSING"].index(p["stage"])
                                 if p.get("stage") in ("EXIT READY", "WATCH", "CLOSING") else 9)]}
         if events or snap["conn"].get("ib_ok"):
@@ -163,13 +190,21 @@ class IBFeed(threading.Thread):
         ibcfg = getattr(config, "ib", None)
         self.host = os.environ.get("APEX_IB_HOST") or getattr(ibcfg, "host", "127.0.0.1")
         env_port = os.environ.get("APEX_IB_PORT")
-        self.ports = [int(env_port)] if env_port else PORTS
+        cfg_paper = getattr(ibcfg, "paper", True)
+        if env_port:
+            self.ports = [int(env_port)]
+        elif readonly:
+            self.ports = PORTS                     # read-only: first Gateway/TWS that answers
+        else:
+            # trading on: IBCfg.paper decides, so a paper config can never reach a live endpoint
+            self.ports = [4002, 7497] if cfg_paper else [4001, 7496]
+        self.cfg_paper = cfg_paper
         self.client_id = int(os.environ.get("APEX_TUI_CLIENT_ID", (getattr(ibcfg, "client_id", 1) or 1) + 50))
         self.account = getattr(ibcfg, "account_id", "") or ""
         self.monitor_cfg = getattr(config, "monitor", None)
         self.ib = None
         self.port = None
-        self._stop = threading.Event()
+        self._halt = threading.Event()
         self._tickers: Dict[int, Any] = {}     # conId -> Ticker (option legs, underlyings)
         self._und: Dict[str, Any] = {}          # symbol -> Ticker
         self._pnl_req = False
@@ -181,7 +216,7 @@ class IBFeed(threading.Thread):
 
     # -- lifecycle -------------------------------------------------------
     def stop(self):
-        self._stop.set()
+        self._halt.set()
 
     def call(self, fn, *args, timeout: float = 30.0):
         """Run fn(ib, *args) on the IB thread and return its result (used for orders / cancels)."""
@@ -189,7 +224,11 @@ class IBFeed(threading.Thread):
         with self._req_lock:
             self.requests.append((fn, args, ev, box))
         if not ev.wait(timeout):
-            raise TimeoutError("IB thread did not answer")
+            with self._req_lock:
+                box["cancelled"] = True          # a timed-out request must never run later
+                if "started" not in box:
+                    raise TimeoutError("IB thread did not answer — request cancelled, nothing sent")
+            ev.wait()                            # already running: wait for its real outcome
         if "exc" in box:
             raise box["exc"]
         return box.get("res")
@@ -207,10 +246,10 @@ class IBFeed(threading.Thread):
         except ImportError:
             self.shared.set_conn(ib="ib_async not installed — pip install ib_async", ib_ok=False)
             return
-        while not self._stop.is_set():
+        while not self._halt.is_set():
             if not (self.ib and self.ib.isConnected()):
                 if not self._connect():
-                    self._stop.wait(15)
+                    self._halt.wait(15)
                     continue
             try:
                 self._poll()
@@ -221,7 +260,7 @@ class IBFeed(threading.Thread):
                 self.ib.sleep(self.interval)
             except Exception as exc:
                 self.shared.error("ib sleep", exc)
-                self._stop.wait(self.interval)
+                self._halt.wait(self.interval)
         if self.ib and self.ib.isConnected():
             self.ib.disconnect()
 
@@ -229,6 +268,10 @@ class IBFeed(threading.Thread):
         with self._req_lock:
             reqs, self.requests = self.requests, []
         for fn, args, ev, box in reqs:
+            with self._req_lock:
+                if box.get("cancelled"):
+                    continue
+                box["started"] = True
             try:
                 box["res"] = fn(self.ib, *args)
             except Exception as exc:
@@ -248,11 +291,23 @@ class IBFeed(threading.Thread):
                 except Exception:
                     pass
                 continue
-            self.ib, self.port = ib, port
-            accts = ib.managedAccounts()
-            self.account = self.account or (accts[0] if accts else "")
-            paper = port in (4002, 7497) or self.account.startswith("D")
-            ib.reqMarketDataType(3)          # live where subscribed, delayed otherwise
+            try:
+                accts = ib.managedAccounts()
+                account = self.account or (accts[0] if accts else "")
+                paper = port in (4002, 7497) or account.startswith("D")
+                if not self.readonly and paper != self.cfg_paper:
+                    raise RuntimeError(f"{account} on :{port} is {'paper' if paper else 'live'} but "
+                                       f"IBCfg.paper={self.cfg_paper}")
+                # type 3: TWS returns live data where subscribed and delayed data otherwise
+                ib.reqMarketDataType(3)
+            except Exception as exc:
+                self.shared.error("ib connect", exc)
+                try:
+                    ib.disconnect()
+                except Exception:
+                    pass
+                continue
+            self.ib, self.port, self.account = ib, port, account
             self._tickers, self._und, self._pnl_req = {}, {}, False
             self.shared.event("IBFeed", f"connected {self.host}:{port} account {self.account}")
             self.shared.set_conn(ib=f"{'IB Gateway' if port in (4001, 4002) else 'TWS'} {self.host}:{port} · "
@@ -261,6 +316,7 @@ class IBFeed(threading.Thread):
                                  ib_ok=True, mode="PAPER" if paper else "LIVE", port=port, account=self.account)
             self._load_nav_history()
             return True
+        self.shared.drop("positions", "account", "greeks", "market", "equity", "spx_bars")
         self.shared.set_conn(ib=f"no IB Gateway/TWS on {self.host}:{'/'.join(map(str, self.ports))}", ib_ok=False)
         return False
 
@@ -530,7 +586,7 @@ class AgentFeed(threading.Thread):
     def __init__(self, shared: Shared, config=None, orats=None, state=None, interval: float = 60.0):
         super().__init__(daemon=True, name="agent-feed")
         self.shared, self.config, self.orats, self.state, self.interval = shared, config, orats, state, interval
-        self._stop = threading.Event()
+        self._halt = threading.Event()
         self._wake = threading.Event()
         self._last_scan = 0.0
         self._last_regime = 0.0
@@ -538,7 +594,7 @@ class AgentFeed(threading.Thread):
         self.force_scan = False
 
     def stop(self):
-        self._stop.set()
+        self._halt.set()
         self._wake.set()
 
     def poke(self, scan: bool = False):
@@ -548,19 +604,19 @@ class AgentFeed(threading.Thread):
     def run(self):
         orats_ok = bool(self.config and getattr(self.config.orats, "token", ""))
         self.shared.set_conn(orats=orats_ok)
-        while not self._stop.is_set():
+        while not self._halt.is_set():
+            self._wake.clear()     # cleared before the pass, so a poke during it triggers another
             for name, fn in (("positions", self._positions_file), ("tax", self._tax), ("margin", self._margin),
                              ("treasury", self._treasury), ("zerodte", self._zerodte), ("agents", self._agents),
                              ("regime", self._regime), ("scanner", self._scanner), ("catalog", self._catalog),
                              ("backtest", self._backtest_file)):
-                if self._stop.is_set():
+                if self._halt.is_set():
                     return
                 try:
                     fn()
                 except Exception as exc:
                     self.shared.error(name, exc)
             self._wake.wait(self.interval)
-            self._wake.clear()
 
     # positions.json — entry dates / exit rules, and the fallback when IB is down
     def _state_positions(self) -> List[Dict]:
@@ -590,6 +646,8 @@ class AgentFeed(threading.Thread):
             return
         pos = [p for p in self._state_positions() if p.get("status", "OPEN") == "OPEN"]
         if not pos:
+            if (self.shared.sections.get("positions") or {}).get("src") == "FILE":
+                self.shared.put(positions={"src": "FILE", "items": []})
             return
         items = []
         for p in pos:
@@ -600,8 +658,10 @@ class AgentFeed(threading.Thread):
             dte = _dte(exp.replace("-", ""))
             items.append(dict(id=p.get("id"), sym=p.get("symbol", "?"), strat=_short_type(p.get("type", "")),
                               exp=_exp_label(exp.replace("-", "")), expiry=exp.replace("-", ""), dte=dte,
-                              strikes="/".join(f"{s:g}" for s in sorted(shorts + longs)), qty=-1,
-                              cost=p.get("entry_credit"), mark=None, pnl=None, delta=None, theta=None,
+                              strikes="/".join(f"{s:g}" for s in sorted(shorts + longs)),
+                              qty=(-1 if p.get("entry_credit") else 1) * abs(
+                                  p.get("quantity") or p.get("qty") or p.get("contracts") or 1),
+                              cost=p.get("entry_credit") or p.get("entry_cost"), mark=None, pnl=None, delta=None, theta=None,
                               pct_tgt=None, sigma=None, spot=p.get("entry_stock_price"), shorts=shorts, longs=longs,
                               stage="CLOSING" if dte == 0 else "WORKING", alert=None,
                               exit_rule=_rule_text(p.get("exit_rules")), legs=[]))
@@ -610,7 +670,18 @@ class AgentFeed(threading.Thread):
     def _tax(self):
         from ..agents.tax import TaxAgent
         positions = self._state_positions()
-        closed = [p for p in positions if p.get("status") == "CLOSED"]
+        year = str(date.today().year)
+        closed = []
+        for p in positions:
+            if p.get("status") != "CLOSED":
+                continue
+            when = str(p.get("exit_date") or p.get("close_date") or "")
+            if when and not when.startswith(year):
+                continue                      # prior tax year
+            q = dict(p)                       # executors save realized_pnl / symbol
+            q.setdefault("exit_pnl", p.get("realized_pnl") or 0)
+            q.setdefault("ticker", p.get("symbol") or "")
+            closed.append(q)
         res = TaxAgent(self.config.tax).run({"action": "summary", "positions": positions, "closed_ytd": closed})
         if not res.success:
             return
@@ -690,7 +761,10 @@ class AgentFeed(threading.Thread):
             return
         entries = self.state.load_signals()
         today = date.today().isoformat()
-        todays = [e for e in entries if str(e.get("timestamp", "")).startswith(today)]
+        todays = [e for e in entries if str(e.get("timestamp", "")).startswith(today) and e.get("signals")]
+        tickers = [e.get("ticker") for e in todays]
+        primary = "SPX" if "SPX" in tickers else (tickers[-1] if tickers else None)
+        todays = [e for e in todays if e.get("ticker") == primary]
         out = {"paused": PAUSE_FLAG.exists()}
         core = tuple(getattr(self.config.zero_dte, "core_signals", ()))
         thresh = getattr(self.config.zero_dte, "composite_min", 3)
@@ -722,6 +796,8 @@ class AgentFeed(threading.Thread):
             out["shadow"] = shadow
         if len(out) > 2:
             self.shared.put(zerodte=out)
+        elif "zerodte" in self.shared.sections:
+            self.shared.drop("zerodte")           # nothing current today: don't keep yesterday's
 
     def _agents(self):
         runs = _read_json(AGENT_RUNS, None)
@@ -843,6 +919,8 @@ class AgentFeed(threading.Thread):
         bt = _read_json(BACKTEST_FILE, None)
         if bt:
             self.shared.put(backtest={"src": "FILE", **bt})
+        elif "backtest" in self.shared.sections:
+            self.shared.drop("backtest")
 
 
 def _short_type(t: str) -> str:

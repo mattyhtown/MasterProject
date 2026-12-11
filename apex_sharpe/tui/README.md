@@ -33,10 +33,14 @@ Every panel title shows a source tag: **IB** (live), **AGENT** (a repo agent com
 | F11 Macros | `keymap.py` and the live command log | — |
 
 ## IB connection
-The console tries ports 4001, 4002, 7496 and 7497 on `IBCfg.host` and uses the first that answers. Set `APEX_IB_PORT` / `APEX_IB_HOST` to pin one. It uses client id `IBCfg.client_id + 50`, or `APEX_TUI_CLIENT_ID`, so it doesn't collide with the pipelines. It connects **read-only** by default.
+Read-only (the default), the console tries ports 4001, 4002, 7496 and 7497 on `IBCfg.host` and uses the first that answers. With trading on it does not autodetect: `IBCfg.paper` picks the ports (4002/7497 for paper, 4001/7496 for live), and it refuses an account whose paper/live status disagrees with `IBCfg.paper`. Set `APEX_IB_PORT` / `APEX_IB_HOST` to pin one. It uses client id `IBCfg.client_id + 50`, or `APEX_TUI_CLIENT_ID`, so it doesn't collide with the pipelines. If the Gateway drops, the IB sections go back to sample data and nothing can be closed.
 
 ## Trading safety
-- By default nothing is sent. With `APEX_TUI_TRADING=1`, **close** sends one combo LMT order at the current mid. The legs carry the closing actions, so the order is always BUY, and a net credit shows as a negative limit. It needs a double press.
+- By default nothing is sent. With `APEX_TUI_TRADING=1`, **close** sends one LMT order at the current mid, on the account shown. One leg goes out as a plain order; several legs go out as a combo.
+- Close needs a second press 0.4–3 s after the first, on the same selected position. Moving the selection, or a duplicate delivery of the same command, stages again instead of confirming.
+- Close is refused when an order on those contracts is already working, when a leg has no two-sided quote, when the legs don't form one recognised structure, and from the kanban layout (1j), which has no row cursor.
+- IB reports legs, not strategies: every option leg with the same symbol and expiry is shown as one position. If you hold two separate strategies in the same expiry, close them in TWS.
 - **roll** closes the position. Re-open the replacement from F2.
 - **HALT** writes `~/.apex/HALT` and `~/.apex/0dte.paused`. With trading on, it also sends `reqGlobalCancel`.
-- **pause 0DTE** toggles `~/.apex/0dte.paused`. `ZeroDTEAgent` does not read that flag yet. Add a check in its poll loop to make the pause stop it.
+- **pause 0DTE** toggles `~/.apex/0dte.paused`. `ZeroDTEAgent` and the pipelines do not read these flags yet. Add a check in their loops to make pause and HALT stop them.
+- `~/.apex` is created private (0700) and the sockets 0600. Anyone who can use the command socket can run every verb, including `--yes`.

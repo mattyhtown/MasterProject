@@ -20,7 +20,7 @@ from textual.widgets import Input, Static
 
 from . import views
 from .cmd_server import APEX_DIR, CMD_SOCK, CommandServer
-from .feeds import PAUSE_FLAG, AgentFeed, IBFeed, Shared, _read_json, _write_json
+from .feeds import PAUSE_FLAG, AgentFeed, IBFeed, Shared, _read_json, _write_json, ensure_dir, write_flag
 from .keymap import textual_bindings
 from .render import AMBER, DIM, GREEN, RED
 
@@ -59,14 +59,15 @@ class ApexApp(App):
         self.sample_only = sample_only
         self.trading = os.environ.get("APEX_TUI_TRADING") == "1"
         self.shared = Shared()
-        self.server = CommandServer(self.handle_verb)
+        self.server = CommandServer(self.handle_verb, self._stage_key)
         saved = _read_json(UI_FILE, {})
         self.screen_name = saved.get("screen", "portfolio")
         self.layouts = {k: saved.get("layouts", {}).get(k, 0) for k in ORDER}
         self.sel = {k: 0 for k in ORDER}
         self.palette = ""
         self.msg = ""
-        self.acked = set(_read_json(ACK_FILE, {}).get(time.strftime("%Y-%m-%d"), []))
+        self._ack_day = time.strftime("%Y-%m-%d")
+        self.acked = set(_read_json(ACK_FILE, {}).get(self._ack_day, []))
         self._seen_version = -1
         self.ib_feed = self.agent_feed = None
         self.snap = self.shared.snapshot()
@@ -131,9 +132,12 @@ class ApexApp(App):
         self.query_one("#status", Static).update(self._status(lid, label, i, len(layouts)))
 
     def _apply_acks(self):
+        today = time.strftime("%Y-%m-%d")
+        if today != self._ack_day:                # acknowledgements last one day
+            self._ack_day, self.acked = today, set(_read_json(ACK_FILE, {}).get(today, []))
         al = self.snap.get("alerts") or {}
         if self.acked and al.get("items"):
-            al["items"] = [a for a in al["items"] if (a.get("id") or a["text"]) not in self.acked]
+            al["items"] = [a for a in al["items"] if _ack_key(a) not in self.acked]
 
     def _header(self) -> Text:
         c, m = self.snap["conn"], self.snap["market"]
@@ -268,19 +272,22 @@ class ApexApp(App):
         if verb == "0dte pause":
             if PAUSE_FLAG.exists():
                 PAUSE_FLAG.unlink()
-                return {"ok": True, "msg": f"0DTE resumed ({PAUSE_FLAG} removed)"}
-            APEX_DIR.mkdir(parents=True, exist_ok=True)
-            PAUSE_FLAG.write_text(time.strftime("%Y-%m-%d %H:%M:%S"))
-            return {"ok": True, "msg": f"0DTE paused ({PAUSE_FLAG} written)"}
+                return {"ok": True, "msg": f"0DTE pause flag removed ({PAUSE_FLAG})"}
+            ok = write_flag(PAUSE_FLAG, time.strftime("%Y-%m-%d %H:%M:%S"))
+            return {"ok": ok, "msg": f"0DTE pause flag written ({PAUSE_FLAG}) — agents must check it to stop"
+                    if ok else f"could not write {PAUSE_FLAG}"}
         if verb == "alert ack":
             items = (self.snap.get("alerts") or {}).get("items") or []
             if not items:
                 return {"ok": False, "msg": "no open alerts"}
             top = items[min(self.sel["positions"], len(items) - 1)] if self.screen_name == "positions" else items[0]
-            self.acked.add(top.get("id") or top["text"])
-            _write_json(ACK_FILE, {time.strftime("%Y-%m-%d"): sorted(self.acked)})
+            self.acked.add(_ack_key(top))
+            day = time.strftime("%Y-%m-%d")
+            merged = sorted(self.acked | set(_read_json(ACK_FILE, {}).get(day, [])))
+            saved = _write_json(ACK_FILE, {day: merged})
             self.redraw()
-            return {"ok": True, "msg": f"acknowledged: {top['text'][:50]}"}
+            return {"ok": saved, "msg": f"acknowledged: {top['text'][:50]}" if saved else
+                    f"acknowledged for this session only — could not write {ACK_FILE}"}
         if verb == "ib sync":
             if self.agent_feed:
                 self.agent_feed.poke()
@@ -309,6 +316,8 @@ class ApexApp(App):
                     return None
                 aid = al[min(sel, len(al) - 1)].get("id")
                 return next((p for p in items if p.get("id") == aid), None)
+            elif lid == "1j":
+                return None                       # kanban shows no row cursor: no close from here
         elif not (self.screen_name == "portfolio" and lid == "1b"):
             return None
         return items[min(sel, len(items) - 1)] if items else None
@@ -318,12 +327,16 @@ class ApexApp(App):
         if not p:
             return {"ok": False, "msg": "select a position first (F3, j/k)"}
         name = f"{p['sym']} {p['strat']} {p['exp']}"
-        if self.snap["positions"].get("src") != "IB" or not p.get("legs"):
+        if (self.snap["positions"].get("src") != "IB" or not p.get("legs")
+                or not self.snap["conn"].get("ib_ok")):
             return {"ok": False, "msg": f"{name}: not a live IB position — nothing sent"}
+        if p.get("strat") == "OPT":
+            return {"ok": False, "msg": f"{name}: legs don't form one recognised structure (several strategies "
+                                        f"may share this expiry) — close it in TWS"}
         if not self.trading:
             return {"ok": False, "msg": f"{name}: read-only console — restart with APEX_TUI_TRADING=1 to send orders"}
         try:
-            res = await asyncio.to_thread(self.ib_feed.call, _close_combo, p["legs"])
+            res = await asyncio.to_thread(self.ib_feed.call, _close_combo, p["legs"], self.ib_feed.account)
         except Exception as exc:
             return {"ok": False, "msg": f"{name}: close failed — {exc}"}
         extra = " · roll: re-open the replacement from F2" if roll else ""
@@ -331,10 +344,9 @@ class ApexApp(App):
         return {"ok": True, "msg": f"{name}: {res}{extra}"}
 
     async def _halt(self) -> dict:
-        APEX_DIR.mkdir(parents=True, exist_ok=True)
-        PAUSE_FLAG.write_text("HALT " + time.strftime("%Y-%m-%d %H:%M:%S"))
-        (APEX_DIR / "HALT").write_text(time.strftime("%Y-%m-%d %H:%M:%S"))
-        msg = "HALT flags written (~/.apex/HALT, 0dte.paused)"
+        ok = write_flag(PAUSE_FLAG, "HALT " + time.strftime("%Y-%m-%d %H:%M:%S"))
+        ok = write_flag(APEX_DIR / "HALT", time.strftime("%Y-%m-%d %H:%M:%S")) and ok
+        msg = "HALT flags written (~/.apex/HALT, 0dte.paused)" if ok else "HALT flags could NOT be written"
         if self.trading and self.ib_feed and self.snap["conn"].get("ib_ok"):
             try:
                 await asyncio.to_thread(self.ib_feed.call, lambda ib: ib.reqGlobalCancel())
@@ -355,37 +367,76 @@ class ApexApp(App):
             "src": a.get("src"),
         })
 
+    def _stage_key(self, verb: str):
+        """What a staged destructive verb is bound to: the confirm must hit the same target."""
+        if verb in ("pos close", "pos roll"):
+            p = self.selected_position()
+            return p.get("id") if p else None
+        return verb
+
     def _save_ui(self):
         _write_json(UI_FILE, {"screen": self.screen_name, "layouts": self.layouts})
 
 
-def _close_combo(ib, legs):
-    """Runs on the IB thread: close every leg as one combo at the current mid (limit)."""
+def _ack_key(alert: dict) -> str:
+    return alert.get("ack_key") or alert.get("id") or alert["text"]
+
+
+def _close_combo(ib, legs, account: str = ""):
+    """Runs on the IB thread: close every leg at the current mid (limit).
+
+    One leg goes out as a plain order; several legs as one combo whose legs carry the closing
+    actions, so the combo order itself is BUY and a net credit shows as a negative limit.
+    Refuses when a close for these contracts is already working, when quantities are not whole
+    contracts, or when any leg lacks a two-sided quote.
+    """
+    from math import gcd
     from ib_async import Bag, ComboLeg, Contract, LimitOrder
+    qtys = [l["qty"] for l in legs]
+    if any(q == 0 or abs(q) != int(abs(q)) for q in qtys):
+        raise RuntimeError("leg quantities are not whole contracts")
+    ids = {l["conId"] for l in legs}
+    for t in ib.openTrades():
+        c = t.contract
+        working = {cl.conId for cl in (c.comboLegs or [])} or {c.conId}
+        if working & ids and not t.isDone():
+            raise RuntimeError(f"an order on these contracts is already working ({t.orderStatus.status}) — "
+                               f"cancel or let it fill first")
     cons = [Contract(conId=l["conId"]) for l in legs]
     ib.qualifyContracts(*cons)
-    base = min(abs(l["qty"]) for l in legs) or 1
-    combo = Bag(symbol=cons[0].symbol, currency="USD", exchange="SMART")
-    if cons[0].symbol in ("SPX", "NDX", "RUT", "XSP"):
-        combo.exchange = "CBOE"
-    mid = 0.0
+    base = 0
+    for q in qtys:
+        base = gcd(base, int(abs(q)))             # exact ratios: 2 and 3 lots → 1 × (2, 3)
     tickers = ib.reqTickers(*cons)
+    mid, parts = 0.0, []
     for c, l, t in zip(cons, legs, tickers):
-        ratio = int(abs(l["qty"]) / base)
-        # closing: buy back shorts, sell longs
-        action = "BUY" if l["qty"] < 0 else "SELL"
-        combo.comboLegs.append(ComboLeg(conId=c.conId, ratio=ratio, action=action, exchange=combo.exchange))
         bid, ask = t.bid, t.ask
         if not (bid == bid and ask == ask and bid > 0 and ask > 0):
             raise RuntimeError(f"no two-sided quote for {c.localSymbol}")
-        leg_mid = (bid + ask) / 2
-        mid += leg_mid * ratio * (1 if action == "BUY" else -1)
-    # the legs already carry the closing actions, so the order itself is always BUY;
-    # a net credit to close shows as a negative limit, which IB accepts for combos
-    price = round(mid, 2)
-    trade = ib.placeOrder(combo, LimitOrder("BUY", base, price))
+        action = "BUY" if l["qty"] < 0 else "SELL"   # closing: buy back shorts, sell longs
+        ratio = int(abs(l["qty"])) // base
+        parts.append((c, action, ratio))
+        mid += (bid + ask) / 2 * ratio * (1 if action == "BUY" else -1)
+    if len(parts) == 1:
+        c, action, _ = parts[0]
+        if not c.exchange:
+            c.exchange = "SMART"
+        order = LimitOrder(action, base, round(abs(mid), 2))
+        contract = c
+    else:
+        contract = Bag(symbol=cons[0].symbol, currency="USD", exchange="SMART")
+        if cons[0].symbol in ("SPX", "NDX", "RUT", "XSP"):
+            contract.exchange = "CBOE"
+        contract.comboLegs = [ComboLeg(conId=c.conId, ratio=r, action=a, exchange=contract.exchange)
+                              for c, a, r in parts]
+        order = LimitOrder("BUY", base, round(mid, 2))
+    if account:
+        order.account = account                   # the account shown, not the routing default
+    trade = ib.placeOrder(contract, order)
     ib.sleep(1)
-    return f"close {base}x @ {price:+.2f} LMT (net {'debit' if price > 0 else 'credit'}) · {trade.orderStatus.status}"
+    price = float(order.lmtPrice)
+    side = "debit" if (order.action == "BUY" and price > 0) else "credit"
+    return f"close {base}x @ {abs(price):.2f} LMT (net {side}) · {trade.orderStatus.status}"
 
 
 def run(config=None, orats=None, state=None, sample_only=False):

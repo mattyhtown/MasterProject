@@ -17,6 +17,8 @@ from typing import Any, Awaitable, Callable, Dict
 
 from .keymap import BY_VERB, CONFIRM_SECONDS
 
+MIN_CONFIRM_GAP = 0.4    # seconds; a retry or double delivery inside this is not a confirmation
+
 APEX_DIR = Path(os.environ.get("APEX_DIR", Path.home() / ".apex"))
 CMD_SOCK = APEX_DIR / "cmd.sock"
 STATE_SOCK = APEX_DIR / "state.sock"
@@ -25,8 +27,11 @@ Handler = Callable[[str, list, str], Awaitable[Dict[str, Any]]]
 
 
 class CommandServer:
-    def __init__(self, handler: Handler):
+    def __init__(self, handler: Handler, stage_key: Callable[[str], Any] = None):
         self.handler = handler
+        self.stage_key = stage_key or (lambda verb: None)   # what a staged verb is bound to
+        self._staged_key: Dict[str, Any] = {}
+        self._owned = False
         self._staged: Dict[str, float] = {}      # verb -> staged_at
         self._subs: set = set()
         self._servers: list = []
@@ -34,16 +39,35 @@ class CommandServer:
         self.staged_verb = None                  # for the footer
 
     async def start(self):
-        APEX_DIR.mkdir(parents=True, exist_ok=True)
+        APEX_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(APEX_DIR, 0o700)                 # sockets are reachable by the console user only
+        if CMD_SOCK.exists():
+            import socket
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            probe.settimeout(0.5)
+            try:
+                probe.connect(str(CMD_SOCK))
+                raise OSError("another console is already serving this APEX_DIR")
+            except (ConnectionRefusedError, FileNotFoundError, socket.timeout):
+                pass                              # stale socket from a dead console
+            finally:
+                probe.close()
         for p in (CMD_SOCK, STATE_SOCK):
             if p.exists():
                 p.unlink()
-        self._servers.append(await asyncio.start_unix_server(self._on_cmd, path=str(CMD_SOCK)))
-        self._servers.append(await asyncio.start_unix_server(self._on_sub, path=str(STATE_SOCK)))
+        old = os.umask(0o177)
+        try:
+            self._servers.append(await asyncio.start_unix_server(self._on_cmd, path=str(CMD_SOCK)))
+            self._servers.append(await asyncio.start_unix_server(self._on_sub, path=str(STATE_SOCK)))
+        finally:
+            os.umask(old)
+        self._owned = True
 
     async def stop(self):
         for s in self._servers:
             s.close()
+        if not self._owned:
+            return                                # never remove another console's sockets
         for p in (CMD_SOCK, STATE_SOCK):
             try:
                 p.unlink()
@@ -72,8 +96,15 @@ class CommandServer:
         now = time.time()
         if action and action.destructive and not yes:
             staged_at = self._staged.get(verb)
-            if staged_at is None or now - staged_at > CONFIRM_SECONDS:
+            key = self.stage_key(verb)
+            # confirm only a deliberate second press on the same target: not a duplicate
+            # delivery (< MIN_CONFIRM_GAP) and not after the selection moved
+            if (staged_at is None or now - staged_at > CONFIRM_SECONDS
+                    or now - staged_at < MIN_CONFIRM_GAP or self._staged_key.get(verb) != key):
+                self._staged.clear()              # one staged action at a time
+                self._staged_key.clear()
                 self._staged[verb] = now
+                self._staged_key[verb] = key
                 self.staged_verb = verb
                 await self.publish({"staged": action.id})
                 asyncio.get_running_loop().call_later(CONFIRM_SECONDS, self._expire, verb)
